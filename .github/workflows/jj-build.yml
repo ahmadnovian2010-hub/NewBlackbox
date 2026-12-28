@@ -10,6 +10,9 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
+      - name: Buang izin SMS dan telepon
+        run: |
+          python3 -c 'import re;p="Bcore/src/main/AndroidManifest.xml";s=open(p,encoding="utf-8").read();s=re.sub(r"<uses-permission[^>]*(SMS|MMS|WAP_PUSH|CALL_LOG|OUTGOING_CALLS|RESPOND_VIA)[^>]*/>","",s);open(p,"w",encoding="utf-8").write(s)'
       - name: Pasang NDK
         run: |
           SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
