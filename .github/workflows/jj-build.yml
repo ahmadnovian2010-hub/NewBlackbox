@@ -671,14 +671,14 @@ jobs:
               }
 
               private String saveLog(Uri uri) throws Exception {
-                  Process process = new ProcessBuilder("logcat", "-d", "-t", "3000", "-b", "main", "-b", "crash", "*:E")
+                  Process process = new ProcessBuilder("logcat", "-d", "-t", "20000", "-b", "main", "-b", "crash", "-b", "system", "*:V")
                           .redirectErrorStream(true).start();
                   try (BufferedReader in = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"));
                        OutputStream out = getContentResolver().openOutputStream(uri)) {
                       out.write(("Android " + Build.VERSION.RELEASE + " " + Build.MODEL + "\n").getBytes("UTF-8"));
                       for (String line; (line = in.readLine()) != null; ) {
-                          if (line.matches("(?i).*(token|cookie|session|passw|passport|authorization|email).*")) continue;
-                          out.write((line + "\n").getBytes("UTF-8"));
+                          if (line.matches("(?i).*(token|cookie|session|passw|passport|authorization|email|secret|signature|x-tt-|x-argus|x-gorgon|device_id|phone).*")) continue;
+                          out.write((line.replaceAll("\\?[^\\s\"]+", "?...") + "\n").getBytes("UTF-8"));
                       }
                   }
                   return "Log tersimpan.";
