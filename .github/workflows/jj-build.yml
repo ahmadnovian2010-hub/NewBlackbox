@@ -10,9 +10,219 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: gradle
+      - uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: jj-debug-keystore-v1
       - name: Buang izin SMS dan telepon
         run: |
           python3 -c 'import re;p="Bcore/src/main/AndroidManifest.xml";s=open(p,encoding="utf-8").read();s=re.sub(r"<uses-permission[^>]*(SMS|MMS|WAP_PUSH|CALL_LOG|OUTGOING_CALLS|RESPOND_VIA)[^>]*/>","",s);open(p,"w",encoding="utf-8").write(s)'
+      - name: Tambah tombol JJ Export
+        run: |
+          mkdir -p app/src/main/java/top/niunaijun/blackboxa/jj
+          cat > app/src/main/java/top/niunaijun/blackboxa/jj/JjDraftActivity.java <<'JAVA'
+          package top.niunaijun.blackboxa.jj;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.TextView;
+
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.util.ArrayList;
+          import java.util.List;
+          import java.util.zip.ZipEntry;
+          import java.util.zip.ZipOutputStream;
+
+          public class JjDraftActivity extends Activity {
+              private static final String PKG = "com.lemon.lvoverseas";
+              private static final int REQ_ZIP = 1;
+              private static final int REQ_REPORT = 2;
+              private TextView status;
+              private File chosen;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  if (state != null && state.getString("chosen") != null) chosen = new File(state.getString("chosen"));
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 60, 40, 40);
+                  Button export = new Button(this);
+                  export.setText("EXPORT DRAFT");
+                  export.setOnClickListener(v -> findDrafts());
+                  Button report = new Button(this);
+                  report.setText("SIMPAN LAPORAN");
+                  report.setOnClickListener(v -> create(REQ_REPORT, "text/plain", "JJ_laporan.txt"));
+                  status = new TextView(this);
+                  status.setText("Tutup CapCut virtual dulu sebelum export.");
+                  box.addView(export);
+                  box.addView(report);
+                  box.addView(status);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  if (chosen != null) out.putString("chosen", chosen.getPath());
+              }
+
+              private List<File> roots() {
+                  List<File> list = new ArrayList<>();
+                  list.add(new File(getFilesDir().getParentFile(), "blackbox/data/user/0/" + PKG));
+                  File ext = getExternalFilesDir("blackbox");
+                  if (ext != null) list.add(new File(ext, "storage/emulated/0/Android/data/" + PKG));
+                  return list;
+              }
+
+              private static boolean isDraft(File dir, File[] kids) {
+                  for (File f : kids) {
+                      String n = f.getName();
+                      if (f.isFile() && (n.equals("draft.extra") || n.equals("draft_content.json")
+                              || n.equals("draft_info.json") || n.equals("draft_meta_info.json")
+                              || n.equals(dir.getName() + ".json"))) return true;
+                  }
+                  return false;
+              }
+
+              private static void scan(File dir, int depth, List<File> found) {
+                  File[] kids = dir.listFiles();
+                  if (kids == null || depth > 12) return;
+                  if (isDraft(dir, kids)) {
+                      found.add(dir);
+                      return;
+                  }
+                  for (File f : kids) if (f.isDirectory()) scan(f, depth + 1, found);
+              }
+
+              private static long size(File f, int depth) {
+                  if (f.isFile()) return f.length();
+                  File[] kids = f.listFiles();
+                  long total = 0;
+                  if (kids != null && depth < 12) for (File k : kids) total += size(k, depth + 1);
+                  return total;
+              }
+
+              private void findDrafts() {
+                  status.setText("Mencari draft...");
+                  new Thread(() -> {
+                      List<File> found = new ArrayList<>();
+                      for (File r : roots()) scan(r, 0, found);
+                      String[] labels = new String[found.size()];
+                      for (int i = 0; i < labels.length; i++) {
+                          labels[i] = found.get(i).getName() + "  (" + size(found.get(i), 0) / 1024 + " KB)";
+                      }
+                      runOnUiThread(() -> {
+                          if (found.isEmpty()) {
+                              status.setText("Draft tidak ditemukan. Tekan SIMPAN LAPORAN lalu kirim filenya.");
+                              return;
+                          }
+                          status.setText("Ditemukan " + found.size() + " folder draft.");
+                          new AlertDialog.Builder(this).setTitle("Pilih draft").setItems(labels, (d, i) -> {
+                              chosen = found.get(i);
+                              create(REQ_ZIP, "application/zip", "JJ_" + chosen.getName() + ".zip");
+                          }).show();
+                      });
+                  }).start();
+              }
+
+              private void create(int req, String type, String name) {
+                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                  intent.addCategory(Intent.CATEGORY_OPENABLE);
+                  intent.setType(type);
+                  intent.putExtra(Intent.EXTRA_TITLE, name);
+                  startActivityForResult(intent, req);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int result, Intent data) {
+                  super.onActivityResult(req, result, data);
+                  if (result != RESULT_OK || data == null || data.getData() == null) return;
+                  Uri uri = data.getData();
+                  status.setText("Menyimpan...");
+                  new Thread(() -> {
+                      String message;
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          if (req == REQ_ZIP) {
+                              ZipOutputStream zip = new ZipOutputStream(out);
+                              add(zip, chosen, chosen.getName(), 0);
+                              zip.finish();
+                              message = "Export selesai.";
+                          } else {
+                              StringBuilder text = new StringBuilder();
+                              for (File r : roots()) {
+                                  text.append("ROOT ").append(r.getPath()).append(r.isDirectory() ? "" : " (tidak ada)").append('\n');
+                                  list(r, "", 0, text);
+                              }
+                              out.write(text.toString().getBytes("UTF-8"));
+                              message = "Laporan tersimpan.";
+                          }
+                      } catch (Exception e) {
+                          message = "GAGAL: " + e;
+                      }
+                      String shown = message;
+                      runOnUiThread(() -> status.setText(shown));
+                  }).start();
+              }
+
+              private static void add(ZipOutputStream zip, File file, String name, int depth) throws Exception {
+                  if (file.isDirectory()) {
+                      File[] kids = file.listFiles();
+                      if (kids == null || depth > 12) throw new java.io.IOException("Folder tidak terbaca: " + name);
+                      zip.putNextEntry(new ZipEntry(name + "/"));
+                      zip.closeEntry();
+                      for (File k : kids) add(zip, k, name + "/" + k.getName(), depth + 1);
+                      return;
+                  }
+                  zip.putNextEntry(new ZipEntry(name));
+                  try (InputStream in = new FileInputStream(file)) {
+                      byte[] buf = new byte[65536];
+                      for (int n; (n = in.read(buf)) > 0; ) zip.write(buf, 0, n);
+                  }
+                  zip.closeEntry();
+              }
+
+              private static void list(File dir, String prefix, int depth, StringBuilder text) {
+                  File[] kids = dir.listFiles();
+                  if (kids == null || depth > 8) return;
+                  for (File f : kids) {
+                      if (text.length() > 1500000) return;
+                      String path = prefix + f.getName();
+                      if (f.isDirectory()) {
+                          text.append(path).append("/\n");
+                          list(f, path + "/", depth + 1, text);
+                      } else {
+                          text.append(path).append("  ").append(f.length()).append('\n');
+                      }
+                  }
+              }
+          }
+          JAVA
+          python3 - <<'PY'
+          p = "app/src/main/AndroidManifest.xml"
+          s = open(p, encoding="utf-8").read()
+          activity = '''    <activity android:name=".jj.JjDraftActivity" android:exported="true" android:label="JJ Export"
+                      android:theme="@android:style/Theme.DeviceDefault" android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>'''
+          assert "</application>" in s
+          open(p, "w", encoding="utf-8").write(s.replace("</application>", activity))
+          PY
       - name: Pasang NDK
         run: |
           SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -26,3 +236,4 @@ jobs:
         with:
           name: JJ-Virtual-APK
           path: app/build/outputs/apk/debug/*.apk
+          
