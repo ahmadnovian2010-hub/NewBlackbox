@@ -699,6 +699,21 @@ jobs:
           assert "</application>" in s
           open(p, "w", encoding="utf-8").write(s.replace("</application>", activity))
           PY
+      - name: Tambal crash dan DCIM
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          base='Bcore/src/main/java/top/niunaijun/blackbox/'
+          def sub(f, old, new):
+              p=pathlib.Path(base+f); s=p.read_text()
+              assert s.count(old)==1, (f, old, s.count(old))
+              p.write_text(s.replace(old,new))
+          d='app/dispatcher/AppServiceDispatcher.java'
+          for sig,ret in (('public int onStartCommand(Intent proxyIntent, int flags, int startId) {','START_NOT_STICKY'),('public boolean onUnbind(Intent proxyIntent) {','false')):
+              sub(d, sig, sig+'\n        if (proxyIntent == null) return %s;'%ret)
+          a='blackRule.add("/sdcard/Pictures");'
+          sub('core/IOCore.java', a, a+'\n        blackRule.add("/sdcard/DCIM");\n        blackRule.add(String.format("/storage/emulated/%d/DCIM", systemUserId));')
+          PY
       - name: Versi rilis supaya lebih ringan
         run: |
           sed -i 's/minifyEnabled true/minifyEnabled false/' app/build.gradle Bcore/build.gradle
