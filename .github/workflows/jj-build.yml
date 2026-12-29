@@ -17,10 +17,276 @@ jobs:
       - name: Buang izin SMS dan telepon
         run: |
           python3 -c 'import re;p="Bcore/src/main/AndroidManifest.xml";s=open(p,encoding="utf-8").read();s=re.sub(r"<uses-permission[^>]*(SMS|MMS|WAP_PUSH|CALL_LOG|OUTGOING_CALLS|RESPOND_VIA)[^>]*/>","",s);open(p,"w",encoding="utf-8").write(s)'
-      - name: Tambah tombol JJ Export
+      - name: Tambah JJ Draft
         run: |
-          mkdir -p app/src/main/java/top/niunaijun/blackboxa/jj
-          cat > app/src/main/java/top/niunaijun/blackboxa/jj/JjDraftActivity.java <<'JAVA'
+          d=app/src/main/java/top/niunaijun/blackboxa/jj
+          mkdir -p $d
+          cat > $d/JjCore.java <<'JAVA'
+          package top.niunaijun.blackboxa.jj;
+
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import java.security.MessageDigest;
+          import java.util.*;
+          import java.util.regex.*;
+          import java.util.zip.*;
+
+          /** Logika draft tanpa kode Android. */
+          public class JjCore {
+              static final String HOLDER = "##placeholder##";
+              static final String REAL = "/data/user/0/com.lemon.lvoverseas";
+              private static final Pattern PATH = Pattern.compile("\"((?:##placeholder##|\\\\?/)(?:[^\"\\\\]|\\\\.)*)\"");
+              private static final Pattern MEDIA = Pattern.compile("(?i).*\\.(jpe?g|png|webp|heic|gif|mp4|mov|mkv|webm|mp3|m4a|aac|wav|ogg|flac)$");
+
+              static String read(File f) throws IOException {
+                  try (InputStream in = new FileInputStream(f)) {
+                      ByteArrayOutputStream b = new ByteArrayOutputStream();
+                      pipe(in, b);
+                      return new String(b.toByteArray(), StandardCharsets.UTF_8);
+                  }
+              }
+
+              static void write(File f, String s) throws IOException {
+                  try (OutputStream out = new FileOutputStream(f)) {
+                      out.write(s.getBytes(StandardCharsets.UTF_8));
+                  }
+              }
+
+              static void pipe(InputStream in, OutputStream out) throws IOException {
+                  byte[] buf = new byte[65536];
+                  for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+              }
+
+              static void copy(File from, File to) throws IOException {
+                  if (from.isDirectory()) {
+                      if (!to.isDirectory() && !to.mkdirs()) throw new IOException("Tidak bisa membuat " + to.getName());
+                      File[] kids = from.listFiles();
+                      if (kids == null) throw new IOException("Tidak terbaca: " + from.getName());
+                      for (File k : kids) copy(k, new File(to, k.getName()));
+                      return;
+                  }
+                  File parent = to.getParentFile();
+                  if (!parent.isDirectory() && !parent.mkdirs()) throw new IOException("Tidak bisa membuat folder");
+                  try (InputStream in = new FileInputStream(from); OutputStream out = new FileOutputStream(to)) {
+                      pipe(in, out);
+                  }
+              }
+
+              static void delete(File f) {
+                  File[] kids = f.listFiles();
+                  if (kids != null) for (File k : kids) delete(k);
+                  f.delete();
+              }
+
+              interface Mapper {
+                  String map(String path) throws IOException;
+              }
+
+              /** Ganti hanya string JSON yang berupa path, sisanya tidak diubah. */
+              static String rewrite(String json, Mapper mapper) throws IOException {
+                  Matcher m = PATH.matcher(json);
+                  StringBuffer out = new StringBuffer();
+                  while (m.find()) {
+                      String old = m.group(1).replace("\\/", "/");
+                      String now = mapper.map(old);
+                      String result = now.equals(old) ? m.group() : "\"" + now.replace("/", "\\/") + "\"";
+                      m.appendReplacement(out, Matcher.quoteReplacement(result));
+                  }
+                  m.appendTail(out);
+                  return out.toString();
+              }
+
+              static String projectName(File dir) {
+                  try {
+                      Matcher m = Pattern.compile("\"name\":\"([^\"\\\\]{1,60})\",\"new_version\"").matcher(read(mainJson(dir)));
+                      if (m.find()) return m.group(1);
+                  } catch (Exception ignored) {
+                  }
+                  return dir.getName();
+              }
+
+              static File mainJson(File dir) {
+                  return new File(dir, dir.getName() + ".json");
+              }
+
+              private static String hash(String s) throws IOException {
+                  try {
+                      StringBuilder b = new StringBuilder();
+                      for (byte x : MessageDigest.getInstance("MD5").digest(s.getBytes(StandardCharsets.UTF_8))) {
+                          b.append(String.format("%02x", x & 255));
+                      }
+                      return b.toString();
+                  } catch (java.security.NoSuchAlgorithmException e) {
+                      throw new IOException(e);
+                  }
+              }
+
+              /** ZIP: media ikut masuk material/, path diganti ##placeholder##. */
+              static String export(File draft, File data, OutputStream target) throws IOException {
+                  String id = draft.getName();
+                  Map<File, String> media = new LinkedHashMap<>();
+                  Set<String> missing = new HashSet<>();
+                  String json = rewrite(read(mainJson(draft)), p -> {
+                      if (p.startsWith(draft.getPath() + "/")) return HOLDER + p.substring(draft.getPath().length());
+                      if (p.startsWith(data.getPath() + "/")) return REAL + p.substring(data.getPath().length());
+                      if (!MEDIA.matcher(p).matches()) return p;
+                      File f = new File(p);
+                      if (!f.isFile()) {
+                          if (!p.startsWith(HOLDER)) missing.add(p);
+                          return p;
+                      }
+                      String ext = p.substring(p.lastIndexOf('.')).toLowerCase(Locale.ROOT);
+                      boolean audio = ext.matches("\\.(mp3|m4a|aac|wav|ogg|flac)");
+                      String name = "material/" + (audio ? "audios/" : "videos/") + hash(p) + ext;
+                      media.put(f, name);
+                      return HOLDER + "/" + name;
+                  });
+                  ZipOutputStream zip = new ZipOutputStream(target);
+                  add(zip, draft, id, id, json);
+                  for (Map.Entry<File, String> e : media.entrySet()) {
+                      zip.putNextEntry(new ZipEntry(id + "/" + e.getValue()));
+                      try (InputStream in = new FileInputStream(e.getKey())) {
+                          pipe(in, zip);
+                      }
+                      zip.closeEntry();
+                  }
+                  zip.finish();
+                  return "Export selesai. Media masuk: " + media.size() + ", tidak terbaca: " + missing.size();
+              }
+
+              private static void add(ZipOutputStream zip, File file, String name, String id, String json) throws IOException {
+                  if (file.isDirectory()) {
+                      File[] kids = file.listFiles();
+                      if (kids == null) throw new IOException("Folder tidak terbaca: " + name);
+                      zip.putNextEntry(new ZipEntry(name + "/"));
+                      zip.closeEntry();
+                      for (File k : kids) add(zip, k, name + "/" + k.getName(), id, json);
+                      return;
+                  }
+                  zip.putNextEntry(new ZipEntry(name));
+                  if (name.equals(id + "/" + id + ".json") || name.equals(id + "/" + id + ".json.guard_backup")) {
+                      zip.write(json.getBytes(StandardCharsets.UTF_8));
+                  } else {
+                      try (InputStream in = new FileInputStream(file)) {
+                          pipe(in, zip);
+                      }
+                  }
+                  zip.closeEntry();
+              }
+
+              static void unzip(InputStream source, File into) throws IOException {
+                  String base = into.getCanonicalPath() + File.separator;
+                  long total = 0;
+                  int count = 0;
+                  try (ZipInputStream zip = new ZipInputStream(source)) {
+                      for (ZipEntry e; (e = zip.getNextEntry()) != null; ) {
+                          File f = new File(into, e.getName());
+                          if (!f.getCanonicalPath().startsWith(base)) throw new IOException("ZIP berbahaya: " + e.getName());
+                          if (++count > 20000) throw new IOException("Isi ZIP terlalu banyak");
+                          if (e.isDirectory()) {
+                              f.mkdirs();
+                              continue;
+                          }
+                          f.getParentFile().mkdirs();
+                          try (OutputStream out = new FileOutputStream(f)) {
+                              byte[] buf = new byte[65536];
+                              for (int n; (n = zip.read(buf)) > 0; ) {
+                                  total += n;
+                                  if (total > 3L << 30) throw new IOException("ZIP terlalu besar");
+                                  out.write(buf, 0, n);
+                              }
+                          }
+                      }
+                  }
+              }
+
+              /** JSON utama = yang paling dangkal dan punya tracks + materials, bernama seperti foldernya. */
+              static File findSource(File dir) throws IOException {
+                  ArrayDeque<File> queue = new ArrayDeque<>();
+                  queue.add(dir);
+                  while (!queue.isEmpty()) {
+                      File[] kids = queue.remove().listFiles();
+                      if (kids == null) continue;
+                      for (File f : kids) {
+                          if (f.isDirectory()) queue.add(f);
+                          else if (f.getName().equals(f.getParentFile().getName() + ".json")) {
+                              String s = read(f);
+                              if (s.contains("\"tracks\"") && s.contains("\"materials\"")) return f;
+                          }
+                      }
+                  }
+                  throw new IOException("ZIP ini bukan draft CapCut");
+              }
+
+              private static void fix(File dir, File target, File data, Set<String> missing, File source) throws IOException {
+                  File[] kids = dir.listFiles();
+                  if (kids == null) return;
+                  for (File f : kids) {
+                      if (f.isDirectory()) {
+                          fix(f, target, data, missing, source);
+                      } else if (f.getName().endsWith(".json") || f.getName().endsWith(".guard_backup")) {
+                          String old = read(f);
+                          String now = rewrite(old, p -> {
+                              if (p.startsWith(HOLDER)) {
+                                  String rest = p.substring(HOLDER.length());
+                                  if (f.equals(source) && !new File(source.getParentFile(), rest).isFile()) missing.add(p);
+                                  return target.getPath() + rest;
+                              }
+                              if (p.startsWith(REAL + "/")) {
+                                  String result = data.getPath() + p.substring(REAL.length());
+                                  if (f.equals(source) && !new File(result).exists()) missing.add(p);
+                                  return result;
+                              }
+                              return p;
+                          });
+                          if (!now.equals(old)) write(f, now);
+                      }
+                  }
+              }
+
+              /** Timpa isi proyek target dengan draft dari ZIP. ID dan folder target tetap. */
+              static String inject(File work, File target, File data, File backup) throws IOException {
+                  File main = findSource(work);
+                  File source = main.getParentFile();
+                  String oldId = source.getName();
+                  String newId = target.getName();
+                  write(main, read(main).replace(oldId, newId));
+                  Set<String> missing = new HashSet<>();
+                  fix(source, target, data, missing, main);
+                  delete(backup);
+                  copy(target, backup);
+                  try {
+                      delete(new File(target, "attachment/patch"));
+                      new File(target, "draft.extra").delete();
+                      File[] kids = source.listFiles();
+                      if (kids == null) throw new IOException("Isi ZIP tidak terbaca");
+                      for (File k : kids) {
+                          String n = k.getName();
+                          if (n.equals(main.getName()) || n.startsWith(main.getName()) || n.equals("draft.extra")
+                                  || n.equals(oldId + "_import_res_path_map")) continue;
+                          copy(k, new File(target, n));
+                      }
+                      copy(main, mainJson(target));
+                      copy(main, new File(target, newId + ".json.guard_backup"));
+                  } catch (IOException e) {
+                      restore(backup, target);
+                      throw e;
+                  }
+                  return "Import selesai. File yang tidak ditemukan: " + missing.size();
+              }
+
+              static void restore(File backup, File target) throws IOException {
+                  if (!mainJson2(backup, target.getName()).isFile()) throw new IOException("Cadangan tidak ada");
+                  delete(target);
+                  copy(backup, target);
+              }
+
+              private static File mainJson2(File backup, String id) {
+                  return new File(backup, id + ".json");
+              }
+          }
+          JAVA
+          cat > $d/JjDraftActivity.java <<'JAVA'
           package top.niunaijun.blackboxa.jj;
 
           import android.app.Activity;
@@ -34,20 +300,28 @@ jobs:
           import android.widget.TextView;
 
           import java.io.File;
-          import java.io.FileInputStream;
           import java.io.InputStream;
           import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
-          import java.util.zip.ZipEntry;
-          import java.util.zip.ZipOutputStream;
+
+          import top.niunaijun.blackbox.BlackBoxCore;
 
           public class JjDraftActivity extends Activity {
               private static final String PKG = "com.lemon.lvoverseas";
-              private static final int REQ_ZIP = 1;
-              private static final int REQ_REPORT = 2;
+              private static final int REQ_EXPORT = 1;
+              private static final int REQ_IMPORT = 2;
               private TextView status;
               private File chosen;
+              private boolean busy;
+
+              private interface Job {
+                  String run() throws Exception;
+              }
+
+              private interface Pick {
+                  void take(File draft);
+              }
 
               @Override
               protected void onCreate(Bundle state) {
@@ -56,20 +330,43 @@ jobs:
                   LinearLayout box = new LinearLayout(this);
                   box.setOrientation(LinearLayout.VERTICAL);
                   box.setPadding(40, 60, 40, 40);
-                  Button export = new Button(this);
-                  export.setText("EXPORT DRAFT");
-                  export.setOnClickListener(v -> findDrafts());
-                  Button report = new Button(this);
-                  report.setText("SIMPAN LAPORAN");
-                  report.setOnClickListener(v -> create(REQ_REPORT, "text/plain", "JJ_laporan.txt"));
                   status = new TextView(this);
-                  status.setText("Tutup CapCut virtual dulu sebelum export.");
-                  box.addView(export);
-                  box.addView(report);
+                  button(box, "IMPORT DRAFT", () -> pickDraft("Proyek mana yang akan DITIMPA?", d -> {
+                      chosen = d;
+                      Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                      intent.setType("*/*");
+                      startActivityForResult(intent, REQ_IMPORT);
+                  }));
+                  button(box, "EXPORT DRAFT", () -> pickDraft("Proyek mana yang di-export?", d -> {
+                      chosen = d;
+                      Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                      intent.setType("application/zip");
+                      intent.putExtra(Intent.EXTRA_TITLE, "JJ_" + JjCore.projectName(d) + ".zip");
+                      startActivityForResult(intent, REQ_EXPORT);
+                  }));
+                  button(box, "BUKA CAPCUT", () -> {
+                      if (!BlackBoxCore.get().launchApk(PKG, 0)) status.setText("Tambahkan CapCut di BlackBox dulu.");
+                  });
+                  button(box, "PULIHKAN", () -> pickDraft("Kembalikan proyek ke sebelum import", d -> run(() -> {
+                      JjCore.restore(backup(d), d);
+                      return "Proyek dipulihkan.";
+                  })));
+                  status.setText("Untuk import: buat dulu 1 proyek kosong (1 foto) di CapCut virtual.");
                   box.addView(status);
                   ScrollView scroll = new ScrollView(this);
                   scroll.addView(box);
                   setContentView(scroll);
+              }
+
+              private void button(LinearLayout box, String text, Runnable action) {
+                  Button b = new Button(this);
+                  b.setText(text);
+                  b.setOnClickListener(v -> {
+                      if (!busy) action.run();
+                  });
+                  box.addView(b);
               }
 
               @Override
@@ -78,162 +375,41 @@ jobs:
                   if (chosen != null) out.putString("chosen", chosen.getPath());
               }
 
-              private List<File> roots() {
-                  List<File> list = new ArrayList<>();
-                  list.add(new File(getFilesDir().getParentFile(), "blackbox/data/user/0/" + PKG));
-                  File ext = getExternalFilesDir("blackbox");
-                  if (ext != null) list.add(new File(ext, "storage/emulated/0/Android/data/" + PKG));
-                  return list;
+              private File data() {
+                  return new File(getFilesDir().getParentFile(), "blackbox/data/user/0/" + PKG);
               }
 
-              private static boolean isDraft(File dir, File[] kids) {
-                  for (File f : kids) {
-                      String n = f.getName();
-                      if (f.isFile() && (n.equals("draft.extra") || n.equals("draft_content.json")
-                              || n.equals("draft_info.json") || n.equals("draft_meta_info.json")
-                              || n.equals(dir.getName() + ".json"))) return true;
+              private File backup(File draft) {
+                  return new File(getFilesDir(), "jj_backup/" + draft.getName());
+              }
+
+              private void stopCapCut() {
+                  try {
+                      BlackBoxCore.get().stopPackage(PKG, 0);
+                  } catch (Throwable ignored) {
                   }
-                  return false;
               }
 
-              private static void scan(File dir, int depth, List<File> found) {
-                  File[] kids = dir.listFiles();
-                  if (kids == null || depth > 12) return;
-                  if (isDraft(dir, kids)) {
-                      found.add(dir);
+              private void pickDraft(String title, Pick pick) {
+                  stopCapCut();
+                  List<File> found = new ArrayList<>();
+                  List<String> labels = new ArrayList<>();
+                  File[] kids = new File(data(), "files/newdrafts").listFiles();
+                  if (kids != null) {
+                      for (File d : kids) {
+                          if (!JjCore.mainJson(d).isFile()) continue;
+                          found.add(d);
+                          labels.add(JjCore.projectName(d));
+                      }
+                  }
+                  if (found.isEmpty()) {
+                      status.setText("Belum ada proyek. Buat 1 proyek di CapCut virtual dulu.");
                       return;
                   }
-                  for (File f : kids) if (f.isDirectory()) scan(f, depth + 1, found);
+                  new AlertDialog.Builder(this).setTitle(title)
+                          .setItems(labels.toArray(new String[0]), (dialog, i) -> pick.take(found.get(i))).show();
               }
 
-              private static long size(File f, int depth) {
-                  if (f.isFile()) return f.length();
-                  File[] kids = f.listFiles();
-                  long total = 0;
-                  if (kids != null && depth < 12) for (File k : kids) total += size(k, depth + 1);
-                  return total;
-              }
-
-              private void findDrafts() {
-                  status.setText("Mencari draft...");
-                  new Thread(() -> {
-                      List<File> found = new ArrayList<>();
-                      for (File r : roots()) scan(r, 0, found);
-                      String[] labels = new String[found.size()];
-                      for (int i = 0; i < labels.length; i++) {
-                          labels[i] = found.get(i).getName() + "  (" + size(found.get(i), 0) / 1024 + " KB)";
-                      }
-                      runOnUiThread(() -> {
-                          if (found.isEmpty()) {
-                              status.setText("Draft tidak ditemukan. Tekan SIMPAN LAPORAN lalu kirim filenya.");
-                              return;
-                          }
-                          status.setText("Ditemukan " + found.size() + " folder draft.");
-                          new AlertDialog.Builder(this).setTitle("Pilih draft").setItems(labels, (d, i) -> {
-                              chosen = found.get(i);
-                              create(REQ_ZIP, "application/zip", "JJ_" + chosen.getName() + ".zip");
-                          }).show();
-                      });
-                  }).start();
-              }
-
-              private void create(int req, String type, String name) {
-                  Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                  intent.addCategory(Intent.CATEGORY_OPENABLE);
-                  intent.setType(type);
-                  intent.putExtra(Intent.EXTRA_TITLE, name);
-                  startActivityForResult(intent, req);
-              }
-
-              @Override
-              protected void onActivityResult(int req, int result, Intent data) {
-                  super.onActivityResult(req, result, data);
-                  if (result != RESULT_OK || data == null || data.getData() == null) return;
-                  Uri uri = data.getData();
-                  status.setText("Menyimpan...");
-                  new Thread(() -> {
-                      String message;
-                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
-                          if (req == REQ_ZIP) {
-                              ZipOutputStream zip = new ZipOutputStream(out);
-                              add(zip, chosen, chosen.getName(), 0);
-                              zip.finish();
-                              message = "Export selesai.";
-                          } else {
-                              StringBuilder text = new StringBuilder();
-                              for (File r : roots()) {
-                                  text.append("ROOT ").append(r.getPath()).append(r.isDirectory() ? "" : " (tidak ada)").append('\n');
-                                  list(r, "", 0, text);
-                              }
-                              out.write(text.toString().getBytes("UTF-8"));
-                              message = "Laporan tersimpan.";
-                          }
-                      } catch (Exception e) {
-                          message = "GAGAL: " + e;
-                      }
-                      String shown = message;
-                      runOnUiThread(() -> status.setText(shown));
-                  }).start();
-              }
-
-              private static void add(ZipOutputStream zip, File file, String name, int depth) throws Exception {
-                  if (file.isDirectory()) {
-                      File[] kids = file.listFiles();
-                      if (kids == null || depth > 12) throw new java.io.IOException("Folder tidak terbaca: " + name);
-                      zip.putNextEntry(new ZipEntry(name + "/"));
-                      zip.closeEntry();
-                      for (File k : kids) add(zip, k, name + "/" + k.getName(), depth + 1);
-                      return;
-                  }
-                  zip.putNextEntry(new ZipEntry(name));
-                  try (InputStream in = new FileInputStream(file)) {
-                      byte[] buf = new byte[65536];
-                      for (int n; (n = in.read(buf)) > 0; ) zip.write(buf, 0, n);
-                  }
-                  zip.closeEntry();
-              }
-
-              private static void list(File dir, String prefix, int depth, StringBuilder text) {
-                  File[] kids = dir.listFiles();
-                  if (kids == null || depth > 8) return;
-                  for (File f : kids) {
-                      if (text.length() > 1500000) return;
-                      String path = prefix + f.getName();
-                      if (f.isDirectory()) {
-                          text.append(path).append("/\n");
-                          list(f, path + "/", depth + 1, text);
-                      } else {
-                          text.append(path).append("  ").append(f.length()).append('\n');
-                      }
-                  }
-              }
-          }
-          JAVA
-          python3 - <<'PY'
-          p = "app/src/main/AndroidManifest.xml"
-          s = open(p, encoding="utf-8").read()
-          activity = '''    <activity android:name=".jj.JjDraftActivity" android:exported="true" android:label="JJ Export"
-                      android:theme="@android:style/Theme.DeviceDefault" android:configChanges="orientation|screenSize|keyboardHidden">
-                      <intent-filter>
-                          <action android:name="android.intent.action.MAIN" />
-                          <category android:name="android.intent.category.LAUNCHER" />
-                      </intent-filter>
-                  </activity>
-              </application>'''
-          assert "</application>" in s
-          open(p, "w", encoding="utf-8").write(s.replace("</application>", activity))
-          PY
-      - name: Pasang NDK
-        run: |
-          SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDK" --licenses > /dev/null || true
-          "$SDK" "ndk;29.0.13846066"
-      - name: Build
-        run: |
-          chmod +x gradlew
-          ./gradlew :app:assembleDebug
-      - uses: actions/upload-artifact@v4
-        with:
-          name: JJ-Virtual-APK
-          path: app/build/outputs/apk/debug/*.apk
-          
+              private void run(Job job) {
+                  busy = true;
+                
