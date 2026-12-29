@@ -3,6 +3,8 @@ on: workflow_dispatch
 jobs:
   apk:
     runs-on: ubuntu-latest
+    env:
+      ANDROID_USER_HOME: /home/runner/.android
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
@@ -12,8 +14,14 @@ jobs:
           cache: gradle
       - uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: jj-debug-keystore-v1
+          path: /home/runner/.android/debug.keystore
+          key: jj-keystore-v2
+      - name: Kunci tanda tangan tetap
+        run: |
+          mkdir -p "$ANDROID_USER_HOME"
+          k="$ANDROID_USER_HOME/debug.keystore"
+          [ -f "$k" ] || keytool -genkeypair -keystore "$k" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          keytool -list -keystore "$k" -storepass android
       - name: Buang izin SMS dan telepon
         run: |
           python3 -c 'import re;p="Bcore/src/main/AndroidManifest.xml";s=open(p,encoding="utf-8").read();s=re.sub(r"<uses-permission[^>]*(SMS|MMS|WAP_PUSH|CALL_LOG|OUTGOING_CALLS|RESPOND_VIA)[^>]*/>","",s);open(p,"w",encoding="utf-8").write(s)'
@@ -34,6 +42,7 @@ jobs:
           /** Logika draft tanpa kode Android. */
           public class JjCore {
               static final String HOLDER = "##placeholder##";
+              static final String RES = "jj_resources";
               static final String REAL = "/data/user/0/com.lemon.lvoverseas";
               private static final Pattern PATH = Pattern.compile("\"((?:##placeholder##|\\\\?/)(?:[^\"\\\\]|\\\\.)*)\"");
               private static final Pattern MEDIA = Pattern.compile("(?i).*\\.(jpe?g|png|webp|heic|gif|mp4|mov|mkv|webm|mp3|m4a|aac|wav|ogg|flac)$");
@@ -126,8 +135,13 @@ jobs:
                   String id = draft.getName();
                   Map<File, String> media = new LinkedHashMap<>();
                   Set<String> missing = new HashSet<>();
+                  Map<String, File> resources = new LinkedHashMap<>();
+                  String files = data.getPath() + "/files/";
                   String json = rewrite(read(mainJson(draft)), p -> {
                       if (p.startsWith(draft.getPath() + "/")) return HOLDER + p.substring(draft.getPath().length());
+                      if (p.startsWith(files) && !p.contains("..") && new File(p).exists()) {
+                          resources.put(p.substring(files.length()), new File(p));
+                      }
                       if (p.startsWith(data.getPath() + "/")) return REAL + p.substring(data.getPath().length());
                       if (!MEDIA.matcher(p).matches()) return p;
                       File f = new File(p);
@@ -150,8 +164,11 @@ jobs:
                       }
                       zip.closeEntry();
                   }
+                  for (Map.Entry<String, File> e : resources.entrySet()) {
+                      add(zip, e.getValue(), id + "/" + RES + "/" + e.getKey(), id, json);
+                  }
                   zip.finish();
-                  return "Export selesai. Media masuk: " + media.size() + ", tidak terbaca: " + missing.size();
+                  return "Export selesai. Efek ikut: " + resources.size() + ", media masuk: " + media.size() + ", tidak terbaca: " + missing.size();
               }
 
               private static void add(ZipOutputStream zip, File file, String name, String id, String json) throws IOException {
@@ -223,6 +240,7 @@ jobs:
                   if (kids == null) return;
                   for (File f : kids) {
                       if (f.isDirectory()) {
+                          if (f.getName().equals(RES)) continue;
                           fix(f, target, data, missing, source);
                       } else if (f.getName().endsWith(".json") || f.getName().endsWith(".guard_backup")) {
                           String old = read(f);
@@ -252,7 +270,17 @@ jobs:
                   String newId = target.getName();
                   write(main, read(main).replace(oldId, newId));
                   Set<String> missing = new HashSet<>();
+                  File bundled = new File(source, RES);
+                  if (bundled.isDirectory()) merge(bundled, new File(data, "files"));
+                  Map<String, String[]> effects = effects(read(main));
+                  write(main, relocate(read(main), effects));
                   fix(source, target, data, missing, main);
+                  Set<String> absent = new TreeSet<>();
+                  for (Map.Entry<String, String[]> e : effects.entrySet()) {
+                      String p = moved(e.getKey(), e.getValue()[0]);
+                      if (p.startsWith(REAL + "/")) p = data.getPath() + p.substring(REAL.length());
+                      if (!new File(p).exists()) absent.add(e.getValue()[1]);
+                  }
                   delete(backup);
                   copy(target, backup);
                   try {
@@ -262,7 +290,7 @@ jobs:
                       if (kids == null) throw new IOException("Isi ZIP tidak terbaca");
                       for (File k : kids) {
                           String n = k.getName();
-                          if (n.equals(main.getName()) || n.startsWith(main.getName()) || n.equals("draft.extra")
+                          if (n.equals(main.getName()) || n.startsWith(main.getName()) || n.equals("draft.extra") || n.equals(RES)
                                   || n.equals(oldId + "_import_res_path_map")) continue;
                           copy(k, new File(target, n));
                       }
@@ -272,7 +300,9 @@ jobs:
                       restore(backup, target);
                       throw e;
                   }
-                  return "Import selesai. File yang tidak ditemukan: " + missing.size();
+                  return absent.isEmpty() ? "Import selesai. Semua efek tersedia."
+                          : "Import selesai.\n\nEfek yang BELUM diunduh (pasang sekali di CapCut virtual):\n- "
+                                  + String.join("\n- ", absent);
               }
 
               static void restore(File backup, File target) throws IOException {
@@ -283,6 +313,118 @@ jobs:
 
               private static File mainJson2(File backup, String id) {
                   return new File(backup, id + ".json");
+              }
+
+              /** Tambahkan file efek tanpa menimpa yang sudah ada. */
+              private static void merge(File from, File to) throws IOException {
+                  if (from.isDirectory()) {
+                      File[] kids = from.listFiles();
+                      if (kids != null) for (File k : kids) merge(k, new File(to, k.getName()));
+                  } else if (!to.exists()) {
+                      copy(from, to);
+                  }
+              }
+
+              /** CapCut versi baru menyimpan efek di resources/effect/artists/ID/hash. */
+              static String moved(String path, String resourceId) {
+                  if (!resourceId.matches("[0-9]+")) return path;
+                  return path.replace("/files/artis_effect/", "/files/resources/effect/artists/" + resourceId + "/");
+              }
+
+              static String relocate(String json, Map<String, String[]> effects) throws IOException {
+                  return rewrite(json, p -> effects.containsKey(p) ? moved(p, effects.get(p)[0]) : p);
+              }
+
+              /** path -> {resource_id, nama} untuk semua efek yang dipakai. */
+              static Map<String, String[]> effects(String json) throws IOException {
+                  Map<String, String[]> out = new LinkedHashMap<>();
+                  collect(new Json(json).value(0), out);
+                  return out;
+              }
+
+              private static void collect(Object o, Map<String, String[]> out) {
+                  if (o instanceof Map) {
+                      Map<?, ?> m = (Map<?, ?>) o;
+                      Object p = m.get("path"), r = m.get("resource_id"), n = m.get("name");
+                      if (p instanceof String && r instanceof String && (((String) p).contains("/files/artis_effect/")
+                              || ((String) p).contains("/files/resources/effect/"))) {
+                          out.put((String) p, new String[]{(String) r, n instanceof String ? (String) n : (String) r});
+                      }
+                      for (Object v : m.values()) collect(v, out);
+                  } else if (o instanceof List) {
+                      for (Object v : (List<?>) o) collect(v, out);
+                  }
+              }
+
+              /** Pembaca JSON kecil. */
+              private static class Json {
+                  private final String s;
+                  private int i;
+
+                  Json(String s) {
+                      this.s = s;
+                  }
+
+                  private char next() throws IOException {
+                      while (i < s.length() && Character.isWhitespace(s.charAt(i))) i++;
+                      if (i >= s.length()) throw new IOException("JSON draft rusak");
+                      return s.charAt(i);
+                  }
+
+                  Object value(int depth) throws IOException {
+                      if (depth > 100) throw new IOException("JSON draft rusak");
+                      char c = next();
+                      if (c == '{') {
+                          i++;
+                          Map<String, Object> m = new LinkedHashMap<>();
+                          while (next() != '}') {
+                              String key = string();
+                              if (next() != ':') throw new IOException("JSON draft rusak");
+                              i++;
+                              m.put(key, value(depth + 1));
+                              if (next() == ',') i++;
+                          }
+                          i++;
+                          return m;
+                      }
+                      if (c == '[') {
+                          i++;
+                          List<Object> l = new ArrayList<>();
+                          while (next() != ']') {
+                              l.add(value(depth + 1));
+                              if (next() == ',') i++;
+                          }
+                          i++;
+                          return l;
+                      }
+                      if (c == '"') return string();
+                      int start = i;
+                      while (i < s.length() && ",}] \n\r\t".indexOf(s.charAt(i)) < 0) i++;
+                      if (i == start) throw new IOException("JSON draft rusak");
+                      return null;
+                  }
+
+                  private String string() throws IOException {
+                      if (next() != '"') throw new IOException("JSON draft rusak");
+                      i++;
+                      StringBuilder b = new StringBuilder();
+                      while (i < s.length()) {
+                          char c = s.charAt(i++);
+                          if (c == '"') return b.toString();
+                          if (c == '\\' && i < s.length()) {
+                              char e = s.charAt(i++);
+                              if (e == 'u' && i + 4 <= s.length()) {
+                                  b.append((char) Integer.parseInt(s.substring(i, i + 4), 16));
+                                  i += 4;
+                              } else {
+                                  b.append(e == 'n' ? '\n' : e == 't' ? '\t' : e == 'r' ? '\r' : e);
+                              }
+                          } else {
+                              b.append(c);
+                          }
+                      }
+                      throw new IOException("JSON draft rusak");
+                  }
               }
           }
           JAVA
