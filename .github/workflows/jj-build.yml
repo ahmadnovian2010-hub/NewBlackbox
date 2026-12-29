@@ -677,7 +677,7 @@ jobs:
                        OutputStream out = getContentResolver().openOutputStream(uri)) {
                       out.write(("Android " + Build.VERSION.RELEASE + " " + Build.MODEL + "\n").getBytes("UTF-8"));
                       for (String line; (line = in.readLine()) != null; ) {
-                          if (line.matches("(?i).*(token|cookie|session|passw|passport|authorization|email|secret|signature|x-tt-|x-argus|x-gorgon|device_id|phone).*")) continue;
+                          if (line.matches("(?i).*(token|cookie|session|passw|passport|authorization|email|secret|signature|x-tt-|x-argus|x-gorgon|device_id|phone|uploader string value|accesskey|secretkey|AKTP|AKLT|STS2).*")) continue;
                           out.write((line.replaceAll("\\?[^\\s\"]+", "?...") + "\n").getBytes("UTF-8"));
                       }
                   }
@@ -711,6 +711,10 @@ jobs:
           d='app/dispatcher/AppServiceDispatcher.java'
           for sig,ret in (('public int onStartCommand(Intent proxyIntent, int flags, int startId) {','START_NOT_STICKY'),('public boolean onUnbind(Intent proxyIntent) {','false')):
               sub(d, sig, sig+'\n        if (proxyIntent == null) return %s;'%ret)
+          p=pathlib.Path('Bcore/src/main/cpp/Utils/VirtualSpoof.cpp'); s=p.read_text()
+          old='    install_property_get_hook();\n'
+          assert s.count(old)==1
+          p.write_text(s.replace(old,''))
           a='blackRule.add("/sdcard/Pictures");'
           sub('core/IOCore.java', a, a+'\n        blackRule.add("/sdcard/DCIM");\n        blackRule.add(String.format("/storage/emulated/%d/DCIM", systemUserId));')
           PY
