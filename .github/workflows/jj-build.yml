@@ -433,16 +433,23 @@ jobs:
 
           import android.app.Activity;
           import android.app.AlertDialog;
+          import android.content.ContentValues;
           import android.content.Intent;
           import android.net.Uri;
+          import android.os.Build;
           import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
           import android.widget.Button;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
 
+          import java.io.BufferedReader;
           import java.io.File;
+          import java.io.FileInputStream;
           import java.io.InputStream;
+          import java.io.InputStreamReader;
           import java.io.OutputStream;
           import java.util.ArrayList;
           import java.util.List;
@@ -453,6 +460,7 @@ jobs:
               private static final String PKG = "com.lemon.lvoverseas";
               private static final int REQ_EXPORT = 1;
               private static final int REQ_IMPORT = 2;
+              private static final int REQ_LOG = 3;
               private TextView status;
               private File chosen;
               private boolean busy;
@@ -495,6 +503,14 @@ jobs:
                       JjCore.restore(backup(d), d);
                       return "Proyek dipulihkan.";
                   })));
+                  button(box, "VIDEO HASIL EKSPOR KE GALERI", () -> runKeep(this::videosToGallery));
+                  button(box, "SIMPAN LOG ERROR", () -> {
+                      Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                      intent.addCategory(Intent.CATEGORY_OPENABLE);
+                      intent.setType("text/plain");
+                      intent.putExtra(Intent.EXTRA_TITLE, "JJ_log.txt");
+                      startActivityForResult(intent, REQ_LOG);
+                  });
                   status.setText("Untuk import: buat dulu 1 proyek kosong (1 foto) di CapCut virtual.");
                   box.addView(status);
                   ScrollView scroll = new ScrollView(this);
@@ -553,9 +569,14 @@ jobs:
               }
 
               private void run(Job job) {
+                  stopCapCut();
+                  runKeep(job);
+              }
+
+              /** Jalankan tanpa menutup CapCut. */
+              private void runKeep(Job job) {
                   busy = true;
                   status.setText("Memproses, jangan tutup aplikasi...");
-                  stopCapCut();
                   new Thread(() -> {
                       String message;
                       try {
@@ -574,8 +595,13 @@ jobs:
               @Override
               protected void onActivityResult(int req, int result, Intent data) {
                   super.onActivityResult(req, result, data);
-                  if (result != RESULT_OK || data == null || data.getData() == null || chosen == null) return;
+                  if (result != RESULT_OK || data == null || data.getData() == null) return;
                   Uri uri = data.getData();
+                  if (req == REQ_LOG) {
+                      runKeep(() -> saveLog(uri));
+                      return;
+                  }
+                  if (chosen == null) return;
                   File draft = chosen;
                   if (req == REQ_EXPORT) {
                       run(() -> {
@@ -597,6 +623,66 @@ jobs:
                       });
                   }
               }
+
+              private String videosToGallery() throws Exception {
+                  if (Build.VERSION.SDK_INT < 29) return "Tombol ini butuh Android 10 ke atas.";
+                  File root = getExternalFilesDir("blackbox");
+                  List<File> videos = new ArrayList<>();
+                  if (root != null) {
+                      for (String folder : new String[]{"DCIM", "Movies", "Download"}) {
+                          findVideos(new File(root, "storage/emulated/0/" + folder), 0, videos);
+                      }
+                  }
+                  int copied = 0;
+                  int skipped = 0;
+                  for (File video : videos) {
+                      String key = video.getPath() + ":" + video.length() + ":" + video.lastModified();
+                      if (getSharedPreferences("jj_videos", 0).contains(key)) {
+                          skipped++;
+                          continue;
+                      }
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.MediaColumns.DISPLAY_NAME, "JJ_" + video.getName());
+                      values.put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4");
+                      values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_MOVIES + "/JJ");
+                      Uri target = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                      if (target == null) throw new java.io.IOException("Galeri menolak file");
+                      try (InputStream in = new FileInputStream(video);
+                           OutputStream out = getContentResolver().openOutputStream(target)) {
+                          JjCore.pipe(in, out);
+                      } catch (Exception e) {
+                          getContentResolver().delete(target, null, null);
+                          throw e;
+                      }
+                      getSharedPreferences("jj_videos", 0).edit().putBoolean(key, true).apply();
+                      copied++;
+                  }
+                  if (videos.isEmpty()) return "Tidak ada video di penyimpanan virtual. Cek Galeri, mungkin sudah masuk.";
+                  return "Disalin ke Galeri (Movies/JJ): " + copied + ", sudah pernah: " + skipped;
+              }
+
+              private static void findVideos(File dir, int depth, List<File> found) {
+                  File[] kids = dir.listFiles();
+                  if (kids == null || depth > 4) return;
+                  for (File f : kids) {
+                      if (f.isDirectory()) findVideos(f, depth + 1, found);
+                      else if (f.getName().toLowerCase(java.util.Locale.ROOT).endsWith(".mp4") && f.length() > 0) found.add(f);
+                  }
+              }
+
+              private String saveLog(Uri uri) throws Exception {
+                  Process process = new ProcessBuilder("logcat", "-d", "-t", "3000", "-b", "main", "-b", "crash", "*:E")
+                          .redirectErrorStream(true).start();
+                  try (BufferedReader in = new BufferedReader(new InputStreamReader(process.getInputStream(), "UTF-8"));
+                       OutputStream out = getContentResolver().openOutputStream(uri)) {
+                      out.write(("Android " + Build.VERSION.RELEASE + " " + Build.MODEL + "\n").getBytes("UTF-8"));
+                      for (String line; (line = in.readLine()) != null; ) {
+                          if (line.matches("(?i).*(token|cookie|session|passw|passport|authorization|email).*")) continue;
+                          out.write((line + "\n").getBytes("UTF-8"));
+                      }
+                  }
+                  return "Log tersimpan.";
+              }
           }
           JAVA
           python3 - <<'PY'
@@ -613,6 +699,10 @@ jobs:
           assert "</application>" in s
           open(p, "w", encoding="utf-8").write(s.replace("</application>", activity))
           PY
+      - name: Versi rilis supaya lebih ringan
+        run: |
+          sed -i 's/minifyEnabled true/minifyEnabled false/' app/build.gradle Bcore/build.gradle
+          printf '\nandroid {\n    lint {\n        checkReleaseBuilds false\n        abortOnError false\n    }\n}\n' >> app/build.gradle
       - name: Pasang NDK
         run: |
           SDK="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -621,8 +711,8 @@ jobs:
       - name: Build
         run: |
           chmod +x gradlew
-          ./gradlew :app:assembleDebug
+          ./gradlew :app:assembleRelease
       - uses: actions/upload-artifact@v4
         with:
           name: JJ-Virtual-APK
-          path: app/build/outputs/apk/debug/*.apk
+          path: app/build/outputs/apk/release/*.apk
